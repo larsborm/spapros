@@ -16,6 +16,7 @@ from sklearn import tree
 from sklearn.metrics import classification_report
 
 import spapros.plotting as pl
+from spapros.evaluation import _fast_forest
 from spapros.evaluation.metrics import (
     get_metric_default_parameters,
     get_metric_names,
@@ -1882,9 +1883,15 @@ def single_forest_classifications(
     if test_subsample > max_counts_test:
         test_subsample = max_counts_test
 
-    X_test, y_test, cts_test = uniform_samples(
-        a, ct_key, set_key="test_set", subsample=test_subsample, seed=seed, celltypes=ref_celltypes
-    )
+    use_fast = _fast_forest.can_use_fast_path(a, ref_celltypes)
+    if use_fast:
+        X_test, y_test, cts_test = _fast_forest.uniform_samples_fast(
+            a, ct_key, set_key="test_set", subsample=test_subsample, seed=seed, celltypes=ref_celltypes
+        )
+    else:
+        X_test, y_test, cts_test = uniform_samples(
+            a, ct_key, set_key="test_set", subsample=test_subsample, seed=seed, celltypes=ref_celltypes
+        )
     if ct_spec_ref is not None:
         masks_test: Optional[Dict[str, np.ndarray[Any, np.dtype[np.bool_]]]] = get_reference_masks(
             cts_test, ct_spec_ref
@@ -1899,7 +1906,21 @@ def single_forest_classifications(
     # for i in tqdm(range(n_trees), desc="Train trees") if tqdm else range(n_trees):
     if progress and verbose:
         forest_task = progress.add_task(task, total=n_trees, level=level)
-    for i in range(n_trees):
+    if use_fast:
+        ct_trees = _fast_forest.train_forest(
+            a,
+            ct_key,
+            celltypes,
+            ref_celltypes,
+            seeds,
+            subsample,
+            max_depth,
+            ct_spec_ref,
+            get_reference_masks,
+            n_jobs,
+            on_tree_done=(lambda: progress.advance(forest_task)) if (progress and verbose) else None,
+        )
+    for i in range(n_trees if not use_fast else 0):
         X_train, y_train, cts_train = uniform_samples(
             a, ct_key, set_key="train_set", subsample=subsample, seed=seeds[i], celltypes=ref_celltypes
         )
@@ -1936,23 +1957,28 @@ def single_forest_classifications(
             if (masks_test is None) or (np.sum(masks_test[ct]) > 0):
                 importances[ct][str(i)] = ct_trees[ct][i].feature_importances_
     # Evaluate trees (we parallelize over tree indices)
-    summary_metric, ct_specific_metric = parallelize(
-        callback=eval_ct_tree_helper,
-        collection=[i for i in range(n_trees)],
-        n_jobs=n_jobs,
-        backend=backend,
-        extractor=pool_eval_ct_tree_helper,
-        show_progress_bar=False,  # =verbose,
-        desc="Evaluate trees",
-    )(
-        celltypes=celltypes,
-        ref_celltypes=ref_celltypes,
-        ct_trees=ct_trees,
-        X_test=X_test,
-        y_test=y_test,
-        cts_test=cts_test,
-        masks=masks_test,
-    )
+    if use_fast:
+        summary_metric, ct_specific_metric = _fast_forest.evaluate_forest(
+            n_trees, celltypes, ref_celltypes, ct_trees, X_test, y_test, cts_test, masks_test, n_jobs
+        )
+    else:
+        summary_metric, ct_specific_metric = parallelize(
+            callback=eval_ct_tree_helper,
+            collection=[i for i in range(n_trees)],
+            n_jobs=n_jobs,
+            backend=backend,
+            extractor=pool_eval_ct_tree_helper,
+            show_progress_bar=False,  # =verbose,
+            desc="Evaluate trees",
+        )(
+            celltypes=celltypes,
+            ref_celltypes=ref_celltypes,
+            ct_trees=ct_trees,
+            X_test=X_test,
+            y_test=y_test,
+            cts_test=cts_test,
+            masks=masks_test,
+        )
     # garbage collection
     del X_test
     del y_test

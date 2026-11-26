@@ -9,6 +9,7 @@ from rich.progress import Progress, TaskID
 from sklearn.decomposition import SparsePCA
 
 from spapros.evaluation.evaluation import forest_classifications, save_forest
+from spapros.selection import _fast_de
 from spapros.util.util import clean_adata
 
 
@@ -228,6 +229,10 @@ def marker_scores(
     df = pd.DataFrame(index=adata.var.index)
     adata_ = adata if isinstance(reference, str) else adata[adata.obs[obs_key].isin(reference)]
     ref = reference if isinstance(reference, str) else "rest"
+    fast = _fast_de.marker_scores_fast(adata_, obs_key, groups, ref)
+    if fast is not None:
+        fast.index = adata.var.index
+        return fast
     a = sc.tl.rank_genes_groups(
         adata_,
         obs_key,
