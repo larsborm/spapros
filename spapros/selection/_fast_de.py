@@ -5,7 +5,7 @@ Average ranks are half-integers and their sums are exact in float64, so computin
 non-zeros and applying scanpy's z-score expression gives bitwise the same scores, without densifying, without
 copying the AnnData, and without computing p-values, BH correction, means/variances and fold changes that spapros
 discards. Set ``SPAPROS_FAST=0`` to use scanpy instead. Falls back to scanpy whenever the inputs fall outside the
-cases verified here (non-categorical/non-string groups, non-unique var names, reference != "rest", ...).
+cases verified here (non-categorical obs column, non-unique var names, reference != "rest", ...).
 """
 
 import os
@@ -99,14 +99,11 @@ def marker_scores_fast(adata, obs_key, groups, reference):
     if reference != "rest" or not adata.var_names.is_unique:
         return None
     col = adata.obs[obs_key]
-    if isinstance(col.dtype, pd.CategoricalDtype):
-        cat = col.array
-    elif col.dtype == object or pd.api.types.is_string_dtype(col.dtype):
-        if not all(isinstance(v, str) for v in col.unique()):
-            return None
-        cat = pd.Categorical(col.to_numpy())  # what scanpy's sanitize_anndata does (sorted categories)
-    else:
+    if not isinstance(col.dtype, pd.CategoricalDtype):
+        # scanpy converts string columns to categoricals itself, and the category order (which sets the column order
+        # of the result) depends on the anndata version (e.g. natural sort), so leave those to scanpy.
         return None
+    cat = col.array
     categories = list(cat.categories)
     if isinstance(groups, str):
         if groups != "all":
