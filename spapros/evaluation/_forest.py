@@ -1,22 +1,19 @@
-"""Bit-identical, faster implementations of the forest training/evaluation inner loops.
+"""Forest training and evaluation used by :func:`spapros.evaluation.evaluation.single_forest_classifications`.
 
-Used by :func:`spapros.evaluation.evaluation.single_forest_classifications`. Set the environment variable
-``SPAPROS_FAST=0`` to fall back to the original implementation (e.g. to verify identical outputs).
-
-What changes (none of it alters results):
-  * ``uniform_samples``: positional indexing instead of repeated AnnData name-based subsetting (the original
-    subsets ``a[all_obs, :]`` once per cell type). Same RNG calls in the same order -> same rows.
+These replace the earlier implementation and give bitwise identical results (checked in
+``tests/selection/test_matches_original.py`` against a copy of the earlier code):
+  * ``uniform_samples``: positional indexing instead of repeated AnnData name-based subsetting. Same RNG calls in the
+    same order, so the same rows are drawn.
   * Training: one persistent thread pool instead of a joblib/loky process pool per tree. sklearn's tree builder
     releases the GIL, so threads scale and nothing is pickled. Several tree indices are kept in flight so that
     secondary forests (few cell types) still use all cores. Every tree keeps its own integer ``random_state``.
     The float32 CSC matrix that sklearn converts to internally is built once per tree index and shared.
   * Evaluation: cell types are integer-coded once; F1 and specificities come from integer counts instead of
     ``classification_report`` + per-celltype string comparisons + ``DataFrame.loc`` writes.
-Not changed: sparse input to sklearn (dense input gives different trees: the sparse splitter accumulates class
-weights in a different order), global ``np.random.seed`` sampling, tree hyperparameters, sorting.
+Input to sklearn stays sparse: dense input gives different trees (the sparse splitter accumulates class weights in a
+different order).
 """
 
-import os
 from collections import deque
 from concurrent.futures import ThreadPoolExecutor
 from typing import Any, Dict, List, Optional
@@ -26,8 +23,6 @@ import pandas as pd
 from scipy.sparse import csr_matrix, issparse
 from sklearn import tree
 from sklearn.metrics import classification_report
-
-ENABLED = os.environ.get("SPAPROS_FAST", "1") != "0"
 
 
 # --------------------------------------------------------------------------------------------------------------------
@@ -88,12 +83,8 @@ def _f1_closed_form_matches_sklearn(n_cases: int = 400, seed: int = 0) -> bool:
 # --------------------------------------------------------------------------------------------------------------------
 # Sampling
 # --------------------------------------------------------------------------------------------------------------------
-def can_use_fast_path(adata, celltypes: List[Any]) -> bool:
-    return ENABLED and adata.obs_names.is_unique and not any(str(ct) == "other" for ct in celltypes)
-
-
-def uniform_samples_fast(adata, ct_key: str, set_key: str, subsample: int, seed: int, celltypes):
-    """Same output as :func:`spapros.evaluation.evaluation.uniform_samples` (requires unique obs_names)."""
+def uniform_samples(adata, ct_key: str, set_key: str, subsample: int, seed: int, celltypes):
+    """See :func:`spapros.evaluation.evaluation.uniform_samples`."""
     set_pos = np.flatnonzero(adata.obs[set_key].to_numpy(dtype=bool))
     ct_col = adata.obs[ct_key]
     ct_vals = ct_col.to_numpy()[set_pos]
@@ -173,7 +164,7 @@ def train_forest(
     with ThreadPoolExecutor(max_workers=n_jobs) as ex:
         for i in range(n_trees):
             # sampling uses the global numpy RNG -> stays sequential in the main thread
-            X_train, y_train, cts_train = uniform_samples_fast(
+            X_train, y_train, cts_train = uniform_samples(
                 a, ct_key, set_key="train_set", subsample=subsample, seed=seeds[i], celltypes=ref_celltypes
             )
             masks = get_reference_masks(cts_train, ct_spec_ref) if ct_spec_ref is not None else None
@@ -216,7 +207,6 @@ def evaluate_forest(
     masks: Optional[Dict[Any, np.ndarray]],
     n_jobs: int,
 ):
-    """Same outputs as ``pool_eval_ct_tree_helper(parallelize(eval_ct_tree_helper, ...))``."""
     use_closed_form = _f1_closed_form_matches_sklearn()
     ref_index = {c: k for k, c in enumerate(ref_celltypes)}
     codes_all = np.fromiter((ref_index.get(c, -1) for c in np.asarray(cts_test)), dtype=np.int64, count=len(cts_test))
@@ -250,7 +240,7 @@ def evaluate_forest(
             col = np.full(n_ref, np.nan)
             has = t > 0
             has[ref_index[ct]] = False
-            col[has] = ok[has] / t[has]  # int64 / int64 -> float64, as np.sum(...) / np.sum(...) in the original
+            col[has] = ok[has] / t[has]  # int64 / int64 -> float64
             spec_cols[ct] = col
         return f1_col, spec_cols
 

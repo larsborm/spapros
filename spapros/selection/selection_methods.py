@@ -9,7 +9,7 @@ from rich.progress import Progress, TaskID
 from sklearn.decomposition import SparsePCA
 
 from spapros.evaluation.evaluation import forest_classifications, save_forest
-from spapros.selection import _fast_de
+from spapros.selection import _wilcoxon
 from spapros.util.util import clean_adata
 
 
@@ -220,40 +220,19 @@ def marker_scores(
         reference:
             See sc.tl.rank_genes_groups().
         rankby_abs:
-            See sc.tl.rank_genes_groups().
+            Has no effect on the scores (scanpy only uses it to order its gene lists). Kept for backwards
+            compatibility.
 
     Returns:
         pd.DataFrame:
             Index are genes as in adata.var.index, columns are names of groups in adata.obs[obs_key].
     """
-    df = pd.DataFrame(index=adata.var.index)
     adata_ = adata if isinstance(reference, str) else adata[adata.obs[obs_key].isin(reference)]
     ref = reference if isinstance(reference, str) else "rest"
-    fast = _fast_de.marker_scores_fast(adata_, obs_key, groups, ref)
-    if fast is not None:
-        fast.index = adata.var.index
-        return fast
-    a = sc.tl.rank_genes_groups(
-        adata_,
-        obs_key,
-        use_raw=False,
-        groups=groups,
-        reference=ref,
-        n_genes=adata.n_vars,
-        rankby_abs=rankby_abs,
-        copy=True,
-        method="wilcoxon",
-        corr_method="benjamini-hochberg",
-    )
-    names = a.uns["rank_genes_groups"]["scores"].dtype.names
-    marker_scores = {
-        name: pd.DataFrame(
-            index=a.uns["rank_genes_groups"]["names"][name], data={name: a.uns["rank_genes_groups"]["scores"][name]}
-        )
-        for name in names
-    }
-    for name in names:
-        df = df.join(marker_scores[name])
+    # Same scores as sc.tl.rank_genes_groups(adata_, obs_key, use_raw=False, groups=groups, reference=ref,
+    # method="wilcoxon"), computed directly from the sparse matrix.
+    df = _wilcoxon.wilcoxon_scores(adata_, obs_key, groups=groups, reference=ref)
+    df.index = adata.var.index
     return df
 
 
