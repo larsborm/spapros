@@ -1,3 +1,4 @@
+from concurrent.futures import ThreadPoolExecutor
 from datetime import datetime
 from typing import Any, Callable, Dict, Iterable, List, Literal, Optional, Tuple, Union
 
@@ -10,6 +11,7 @@ from sklearn.decomposition import SparsePCA
 
 from spapros.evaluation.evaluation import forest_classifications, save_forest
 from spapros.selection import _wilcoxon
+from spapros.util.mp_util import _get_n_cores
 from spapros.util.util import clean_adata
 
 
@@ -544,11 +546,16 @@ def add_DE_genes_to_trees(
             select_DE_task = progress.add_task(
                 "Select DE genes for celltypes with outliers...", total=len(ct_to_reference), level=level + 1
             )
-        for ct in ct_to_reference:
-            # if verbosity > 2:
-            #     print(f"\t ...for celltype {ct} with reference group {ct_to_reference[ct]}")
-            df_ct_DE = select_DE_genes(
-                adata[:, [g for g in adata.var_names if not (g in genes)]],
+        # The DE tests of one step are independent (same data, same candidate genes, one celltype each), so they run
+        # in threads (numpy/scipy release the GIL for the heavy parts). The results are merged into DE_info one by one
+        # in the original celltype order below, so the outcome is the same for any n_jobs.
+        genes_set = set(genes)
+        DE_candidates = [g for g in adata.var_names if g not in genes_set]  # same list as before, built once per step
+        cts_DE = list(ct_to_reference)
+
+        def _select_DE_for_ct(ct):
+            return select_DE_genes(
+                adata[:, DE_candidates],
                 n_DE,
                 per_group=True,
                 obs_key=ct_key,
@@ -562,6 +569,17 @@ def add_DE_genes_to_trees(
                 task=f"Select DE genes for {ct}...",
                 verbosity=verbosity,
             )
+
+        n_threads = min(_get_n_cores(tree_clf_kwargs.get("n_jobs", 1)), len(cts_DE))
+        if n_threads > 1:
+            with ThreadPoolExecutor(max_workers=n_threads) as ex:
+                DE_results = list(ex.map(_select_DE_for_ct, cts_DE))
+        else:
+            DE_results = [_select_DE_for_ct(ct) for ct in cts_DE]
+
+        for ct, df_ct_DE in zip(cts_DE, DE_results):
+            # if verbosity > 2:
+            #     print(f"\t ...for celltype {ct} with reference group {ct_to_reference[ct]}")
             if verbosity > 2:
                 print(f"\t\t Selected: {df_ct_DE[df_ct_DE['selection']].index.tolist()}")
             # Add rows and update values in DE_info

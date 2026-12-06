@@ -86,7 +86,7 @@ def assert_identical(a, b, path="result"):
         assert a == b, f"{path}: {a!r} vs {b!r}"
 
 
-@pytest.mark.parametrize("n_jobs", [1, 2])
+@pytest.mark.parametrize("n_jobs", [1, 2, 4])
 def test_select_probeset(adata_pbmc3k, use_original_code, n_jobs):
     def select():
         selector = se.ProbesetSelector(
