@@ -13,24 +13,27 @@ import pandas as pd
 from scipy import sparse
 
 
-def rank_sums_sparse(X, codes, n_groups):
-    """Exact Wilcoxon rank sums per (group, gene).
+# Genes are ranked independently, so the non-zeros are processed in blocks of whole genes of about this many values.
+# This bounds the temporary arrays (~100 bytes per value) independent of the data size; the results do not depend on it.
+CHUNK_NNZ = 1 << 22
 
-    X: (n_cells, n_genes) scipy sparse or dense array. codes: int array (n_cells,), group code per
-    cell, -1 = belongs to no tested group (still part of the ranking). Returns float64 (n_groups, n_genes).
-    """
-    n_cells, n_genes = X.shape
-    if sparse.issparse(X):
-        Xc = sparse.csc_matrix(X, copy=True)
-        Xc.sum_duplicates()
-        Xc.eliminate_zeros()
-        indptr, rows, vals = Xc.indptr, Xc.indices, Xc.data
+
+def canonical_csc(X):
+    """CSC with summed duplicates and without explicit zeros. Copies only when X is not like that already."""
+    if sparse.issparse(X) and X.format == "csc":
+        if X.has_canonical_format and not (X.data == 0).any():
+            return X
+        Xc = X.copy()
     else:
-        Xd = np.asarray(X)
-        nz = Xd != 0
-        cols_nz, rows = np.nonzero(nz.T)
-        vals = Xd[rows, cols_nz]
-        indptr = np.concatenate([[0], np.cumsum(np.bincount(cols_nz, minlength=n_genes))])
+        Xc = sparse.csc_matrix(X)  # new arrays
+    Xc.sum_duplicates()
+    Xc.eliminate_zeros()
+    return Xc
+
+
+def _rank_sums_block(indptr, rows, vals, codes, n_groups, n_cells):
+    """Rank sums of the non-zeros, zero-rank per gene, for the genes of one CSC block (indptr starts at 0)."""
+    n_genes = len(indptr) - 1
     nnz_col = np.diff(indptr)
     col = np.repeat(np.arange(n_genes), nnz_col)
 
@@ -40,15 +43,18 @@ def rank_sums_sparse(X, codes, n_groups):
         b = vals.view(np.uint32)
         b = np.where(b & np.uint32(0x80000000), ~b, b | np.uint32(0x80000000)).astype(np.uint64)
         order = np.argsort((col.astype(np.uint64) << np.uint64(32)) | b)
+        del b
     else:
         order = np.lexsort((vals, col))
     v, c, r = vals[order], col[order], rows[order]
+    del order, col
     pos = np.arange(v.size) - indptr[c]  # 0-based position among the gene's non-zeros
 
     n_neg = np.bincount(c[v < 0], minlength=n_genes)
     n_zero = n_cells - nnz_col
     # 1-based rank if there were no ties: zeros sit between negatives and positives
     base = pos + 1 + np.where(pos < n_neg[c], 0, n_zero[c])
+    del pos
 
     # average over runs of equal values within a gene (runs never straddle the zero block)
     new_run = np.ones(v.size, dtype=bool)
@@ -56,8 +62,10 @@ def rank_sums_sparse(X, codes, n_groups):
         new_run[1:] = (c[1:] != c[:-1]) | (v[1:] != v[:-1])
     run_id = np.cumsum(new_run) - 1
     starts = np.flatnonzero(new_run)
-    ends = np.append(starts[1:], v.size) - 1
+    del new_run
+    ends = np.append(starts[1:], v.size)[: starts.size] - 1  # empty if the block has no non-zeros
     rank = 0.5 * (base[starts] + base[ends])[run_id]  # half-integers, exact
+    del base, run_id, v
 
     zero_rank = n_neg + 0.5 * (n_zero + 1)  # average rank of the zero block, per gene
 
@@ -66,6 +74,44 @@ def rank_sums_sparse(X, codes, n_groups):
     flat = g[keep] * n_genes + c[keep]
     nz_sum = np.bincount(flat, weights=rank[keep], minlength=n_groups * n_genes).reshape(n_groups, n_genes)
     nz_cnt = np.bincount(flat, minlength=n_groups * n_genes).reshape(n_groups, n_genes)
+    return nz_sum, nz_cnt, zero_rank
+
+
+def rank_sums_sparse(X, codes, n_groups, chunk_nnz=None):
+    """Exact Wilcoxon rank sums per (group, gene).
+
+    X: (n_cells, n_genes) scipy sparse or dense array. codes: int array (n_cells,), group code per
+    cell, -1 = belongs to no tested group (still part of the ranking). Returns float64 (n_groups, n_genes).
+    The genes are processed in blocks of about ``chunk_nnz`` non-zeros (default :data:`CHUNK_NNZ`). Rank sums are sums
+    of half-integers, exact in float64, so the result is the same for any block size.
+    """
+    n_cells, n_genes = X.shape
+    chunk_nnz = CHUNK_NNZ if chunk_nnz is None else chunk_nnz
+    if sparse.issparse(X):
+        Xc = canonical_csc(X)
+        indptr, rows, vals = Xc.indptr, Xc.indices, Xc.data
+    else:
+        Xd = np.asarray(X)
+        nz = Xd != 0
+        cols_nz, rows = np.nonzero(nz.T)
+        vals = Xd[rows, cols_nz]
+        indptr = np.concatenate([[0], np.cumsum(np.bincount(cols_nz, minlength=n_genes))])
+    indptr = np.asarray(indptr, dtype=np.int64)
+    codes = np.asarray(codes)
+
+    nz_sum = np.zeros((n_groups, n_genes))
+    nz_cnt = np.zeros((n_groups, n_genes), dtype=np.intp)
+    zero_rank = np.zeros(n_genes)
+    j0 = 0
+    while j0 < n_genes:
+        j1 = int(np.searchsorted(indptr, indptr[j0] + chunk_nnz, side="right")) - 1
+        j1 = min(max(j1, j0 + 1), n_genes)  # at least one gene, even if it has more non-zeros than chunk_nnz
+        s, e = indptr[j0], indptr[j1]
+        nz_sum[:, j0:j1], nz_cnt[:, j0:j1], zero_rank[j0:j1] = _rank_sums_block(
+            indptr[j0 : j1 + 1] - s, rows[s:e], vals[s:e], codes, n_groups, n_cells
+        )
+        j0 = j1
+
     n_in_group = np.bincount(codes[codes >= 0], minlength=n_groups)
     zeros_in_group = n_in_group[:, None] - nz_cnt
     return nz_sum + zeros_in_group * zero_rank[None, :], n_in_group
@@ -131,6 +177,8 @@ def wilcoxon_scores(adata, obs_key: str, groups="all", reference: str = "rest") 
     if not sparse.issparse(X):
         X = np.asarray(X)
     if reference == "rest":
+        if sparse.issparse(X):
+            X = canonical_csc(X)  # frees adata.X's copy for a view: keeps only one copy of the values in memory
         group_of_category = np.full(len(categories) + 1, -1, dtype=np.int64)  # last entry: missing values
         for k, g in enumerate(tested):
             group_of_category[cat_index[g]] = k

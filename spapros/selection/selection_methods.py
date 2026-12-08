@@ -6,6 +6,7 @@ import numpy as np
 import pandas as pd
 import scanpy as sc
 import scipy
+import scipy.sparse
 from rich.progress import Progress, TaskID
 from sklearn.decomposition import SparsePCA
 
@@ -338,6 +339,114 @@ def select_DE_genes(
         return selection
 
 
+# Peak memory of one DE test (select_DE_genes) per non-zero value of its cells, with margin (measured: ~24 bytes for
+# the copy of the reference cells' values plus the CSC copy; the ranking works in bounded gene blocks, see _wilcoxon).
+DE_BYTES_PER_NNZ = 40
+# Share of the free memory (at the start of each DE step) that the DE tests running at the same time may use.
+DE_MEMORY_FRACTION = 0.5
+
+
+def _available_memory() -> Optional[int]:
+    """Bytes this process can still allocate: the smallest of the free memory of the machine and the headroom of
+    every cgroup memory limit above it (e.g. a slurm job's limit). None if unknown."""
+    import os
+
+    avail = []
+    try:
+        import psutil
+
+        avail.append(psutil.virtual_memory().available)
+    except Exception:
+        pass
+
+    def read(path):
+        with open(path) as f:
+            return f.read().strip()
+
+    def reclaimable(stat_path, key):
+        try:
+            for line in read(stat_path).splitlines():
+                k, v = line.split()
+                if k == key:
+                    return int(v)
+        except Exception:
+            pass
+        return 0
+
+    try:
+        for line in read("/proc/self/cgroup").splitlines():
+            _, controllers, path = line.split(":", 2)
+            if controllers == "":  # cgroup v2
+                d = "/sys/fs/cgroup" + path.rstrip("/")
+                while d.startswith("/sys/fs/cgroup"):
+                    try:
+                        limit = read(f"{d}/memory.max")
+                        if limit != "max":
+                            used = int(read(f"{d}/memory.current")) - reclaimable(f"{d}/memory.stat", "inactive_file")
+                            avail.append(int(limit) - used)
+                    except OSError:
+                        pass
+                    if d == "/sys/fs/cgroup":
+                        break
+                    d = os.path.dirname(d)
+            elif "memory" in controllers.split(","):  # cgroup v1
+                d = "/sys/fs/cgroup/memory" + path.rstrip("/")
+                try:
+                    limit = int(read(f"{d}/memory.limit_in_bytes"))
+                    if limit < 1 << 60:
+                        used = int(read(f"{d}/memory.usage_in_bytes")) - reclaimable(
+                            f"{d}/memory.stat", "total_inactive_file"
+                        )
+                        avail.append(limit - used)
+                except OSError:
+                    pass
+    except Exception:
+        pass
+    return max(min(avail), 0) if avail else None
+
+
+def _estimate_nnz_per_group(adata: sc.AnnData, obs_key: str, n_sample: int = 64, seed: int = 0) -> pd.Series:
+    """Estimated number of non-zero values of each group's cells (mean of up to n_sample cells per group x group size).
+    Only used to plan memory, so an estimate from a few cells is enough."""
+    groups = adata.obs[obs_key].astype(str).to_numpy()
+    rng = np.random.default_rng(seed)
+    cells_of = pd.Series(np.arange(len(groups))).groupby(groups).indices
+    idx = np.sort(
+        np.concatenate([rng.choice(c, min(len(c), n_sample), replace=False) for c in cells_of.values()])
+    )
+    X = adata[idx].X
+    nnz = np.diff(scipy.sparse.csr_matrix(X).indptr) if scipy.sparse.issparse(X) else (np.asarray(X) != 0).sum(axis=1)
+    sizes = pd.Series({g: len(c) for g, c in cells_of.items()})
+    return pd.Series(nnz).groupby(groups[idx]).mean() * sizes
+
+
+def _map_memory_limited(fn, items: list, costs: list, n_threads: int) -> list:
+    """[fn(x) for x in items], run in n_threads threads such that the estimated memory (costs, bytes) of the calls
+    that run at the same time stays below DE_MEMORY_FRACTION of the free memory. A call larger than that runs alone.
+    The results are in the order of items."""
+    import threading
+
+    free = _available_memory()
+    budget = DE_MEMORY_FRACTION * free if free is not None else float("inf")
+    lock = threading.Condition()
+    in_use = [0.0]
+
+    def run(i):
+        cost = min(costs[i], budget)
+        with lock:
+            lock.wait_for(lambda: in_use[0] + cost <= budget or in_use[0] == 0)
+            in_use[0] += cost
+        try:
+            return fn(items[i])
+        finally:
+            with lock:
+                in_use[0] -= cost
+                lock.notify_all()
+
+    with ThreadPoolExecutor(max_workers=n_threads) as ex:
+        return list(ex.map(run, range(len(items))))
+
+
 #################################################################################
 # Procedure to add DE genes with specific reference groups to trees of interest #
 #################################################################################
@@ -521,6 +630,7 @@ def add_DE_genes_to_trees(
     DE_info = pd.DataFrame(columns=["step"] + all_celltypes + ref_columns)
 
     step = 1
+    nnz_per_ct = None  # estimated once, when the DE tests run in threads
 
     # if verbosity > 0:
     #     print("Add DE genes with specific reference groups to improve tree performance...")
@@ -572,8 +682,15 @@ def add_DE_genes_to_trees(
 
         n_threads = min(_get_n_cores(tree_clf_kwargs.get("n_jobs", 1)), len(cts_DE))
         if n_threads > 1:
-            with ThreadPoolExecutor(max_workers=n_threads) as ex:
-                DE_results = list(ex.map(_select_DE_for_ct, cts_DE))
+            # Each test holds its reference cells' values in memory, so tests also wait for memory, not only a thread
+            if nnz_per_ct is None:
+                nnz_per_ct = _estimate_nnz_per_group(adata, ct_key)
+            gene_frac = len(DE_candidates) / max(adata.n_vars, 1)
+            costs = [
+                DE_BYTES_PER_NNZ * gene_frac * float(nnz_per_ct.reindex(ct_to_reference[ct]).fillna(0).sum())
+                for ct in cts_DE
+            ]
+            DE_results = _map_memory_limited(_select_DE_for_ct, cts_DE, costs, n_threads)
         else:
             DE_results = [_select_DE_for_ct(ct) for ct in cts_DE]
 

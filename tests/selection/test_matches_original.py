@@ -13,7 +13,7 @@ import pytest
 from spapros import se
 from spapros.evaluation import _forest
 from spapros.evaluation.evaluation import single_forest_classifications
-from spapros.selection import _wilcoxon
+from spapros.selection import _wilcoxon, selection_methods
 from spapros.selection.selection_methods import marker_scores
 
 
@@ -86,8 +86,10 @@ def assert_identical(a, b, path="result"):
         assert a == b, f"{path}: {a!r} vs {b!r}"
 
 
-@pytest.mark.parametrize("n_jobs", [1, 2, 4])
-def test_select_probeset(adata_pbmc3k, use_original_code, n_jobs):
+@pytest.mark.parametrize("n_jobs, free_memory", [(1, None), (2, None), (4, None), (4, 1)])
+def test_select_probeset(adata_pbmc3k, use_original_code, n_jobs, free_memory):
+    """free_memory=1 byte: the memory limit lets only one DE test run at a time (in the threaded code path)."""
+
     def select():
         selector = se.ProbesetSelector(
             adata_pbmc3k.copy(),
@@ -107,7 +109,10 @@ def test_select_probeset(adata_pbmc3k, use_original_code, n_jobs):
             "forest_clfs": selector.forest_clfs,
         }
 
-    assert_identical(*run_both(use_original_code, select))
+    with pytest.MonkeyPatch.context() as mp:  # separate from the fixture's monkeypatch, which run_both undoes
+        if free_memory is not None:
+            mp.setattr(selection_methods, "_available_memory", lambda: free_memory)
+        assert_identical(*run_both(use_original_code, select))
 
 
 @pytest.mark.parametrize(
@@ -121,14 +126,19 @@ def test_select_probeset(adata_pbmc3k, use_original_code, n_jobs):
     ],
 )
 @pytest.mark.parametrize("obs_dtype", ["category", "object"])
-def test_marker_scores(adata_pbmc3k, use_original_code, groups, reference, obs_dtype):
+@pytest.mark.parametrize("chunk_nnz", [None, 1, 4999])
+def test_marker_scores(adata_pbmc3k, use_original_code, groups, reference, obs_dtype, chunk_nnz):
+    """chunk_nnz: rank the genes in blocks of this many non-zeros (1: one gene per block)."""
     adata = adata_pbmc3k.copy()
     adata.obs["celltype"] = adata.obs["celltype"].astype(str).astype(obs_dtype)
-    assert_identical(
-        *run_both(
-            use_original_code, lambda: marker_scores(adata, obs_key="celltype", groups=groups, reference=reference)
+    with pytest.MonkeyPatch.context() as mp:  # separate from the fixture's monkeypatch, which run_both undoes
+        if chunk_nnz is not None:
+            mp.setattr(_wilcoxon, "CHUNK_NNZ", chunk_nnz)
+        assert_identical(
+            *run_both(
+                use_original_code, lambda: marker_scores(adata, obs_key="celltype", groups=groups, reference=reference)
+            )
         )
-    )
 
 
 @pytest.mark.parametrize("obs_dtype", ["category", "object"])
