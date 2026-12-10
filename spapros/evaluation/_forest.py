@@ -3,7 +3,9 @@
 These replace the earlier implementation and give bitwise identical results (checked in
 ``tests/selection/test_matches_original.py`` against a copy of the earlier code):
   * ``uniform_samples``: positional indexing instead of repeated AnnData name-based subsetting. Same RNG calls in the
-    same order, so the same rows are drawn.
+    same order, so the same rows are drawn. Cell types are compared as integer codes, not strings.
+  * ``reference_masks`` (used by ``evaluation.get_reference_masks``): one integer lookup per cell type instead of
+    ``np.isin`` on the labels (which converts a Categorical to Python strings and sorts them, for every cell type).
   * Training: one persistent thread pool instead of a joblib/loky process pool per tree. sklearn's tree builder
     releases the GIL, so threads scale and nothing is pickled. Several tree indices are kept in flight so that
     secondary forests (few cell types) still use all cores. Every tree keeps its own integer ``random_state``.
@@ -81,18 +83,57 @@ def _f1_closed_form_matches_sklearn(n_cases: int = 400, seed: int = 0) -> bool:
 
 
 # --------------------------------------------------------------------------------------------------------------------
+# Cell type labels as integer codes
+# --------------------------------------------------------------------------------------------------------------------
+_NO_CODE = -2  # code of a label that does not occur: matches nothing (missing values have code -1)
+
+
+def label_codes(values):
+    """Integer codes and the distinct labels (numpy array) of a label vector (pandas Categorical or Series, array or
+    list). Equal labels get the same code, missing values get -1.
+
+    Comparisons are then done on the few distinct labels, with the same numpy operation as before (``==``,
+    ``np.isin``), and spread to all cells by indexing with the codes, so the results are the same as before.
+    """
+    if isinstance(values, pd.Series):
+        values = values.array
+    if isinstance(values, pd.Categorical):
+        return np.asarray(values.codes, dtype=np.int64), np.asarray(values.categories)
+    codes, uniques = pd.factorize(np.asarray(values, dtype=object))
+    return np.asarray(codes, dtype=np.int64), np.asarray(uniques)
+
+
+def code_of(labels: np.ndarray, label) -> int:
+    """Code of the label equal (``==``) to label (labels from :func:`label_codes`), or a code that matches nothing."""
+    k = np.flatnonzero(labels == label)
+    return int(k[0]) if k.size else _NO_CODE
+
+
+def reference_masks(cts, ct_to_ref: Dict[Any, list]) -> Dict[Any, np.ndarray]:
+    """{ct: np.isin(cts, ct_to_ref[ct])}, with np.isin applied to the distinct labels only."""
+    codes, labels = label_codes(cts)
+    masks = {}
+    for ct, ref in ct_to_ref.items():
+        lut = np.zeros(len(labels) + 1, dtype=bool)  # last entry is looked up by code -1 (missing value): False
+        lut[:-1] = np.isin(labels, ref)
+        masks[ct] = lut[codes]
+    return masks
+
+
+# --------------------------------------------------------------------------------------------------------------------
 # Sampling
 # --------------------------------------------------------------------------------------------------------------------
 def uniform_samples(adata, ct_key: str, set_key: str, subsample: int, seed: int, celltypes):
     """See :func:`spapros.evaluation.evaluation.uniform_samples`."""
     set_pos = np.flatnonzero(adata.obs[set_key].to_numpy(dtype=bool))
     ct_col = adata.obs[ct_key]
-    ct_vals = ct_col.to_numpy()[set_pos]
+    codes_all, labels = label_codes(ct_col)
+    set_codes = codes_all[set_pos]
     if isinstance(celltypes, str) and celltypes == "all":
         celltypes = list(ct_col.iloc[set_pos].unique())
     sel = []
     for ct in celltypes:
-        ct_pos = set_pos[ct_vals == ct]
+        ct_pos = set_pos[set_codes == code_of(labels, ct)]
         n_obs = len(ct_pos)
         np.random.seed(seed=seed)
         if n_obs > subsample:
@@ -104,8 +145,8 @@ def uniform_samples(adata, ct_key: str, set_key: str, subsample: int, seed: int,
 
     X = adata.X[rows] if issparse(adata.X) else csr_matrix(adata.X[rows])
     cts = ct_col.values[rows]
-    cts_np = np.asarray(cts)
-    y = {ct: np.where(cts_np == ct, ct, "other") for ct in celltypes}
+    row_codes = codes_all[rows]
+    y = {ct: np.where(row_codes == code_of(labels, ct), ct, "other") for ct in celltypes}
     return X, y, cts
 
 

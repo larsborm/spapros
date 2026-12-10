@@ -12,7 +12,7 @@ import pytest
 
 from spapros import se
 from spapros.evaluation import _forest
-from spapros.evaluation.evaluation import single_forest_classifications
+from spapros.evaluation.evaluation import get_reference_masks, single_forest_classifications
 from spapros.selection import _wilcoxon, selection_methods
 from spapros.selection.selection_methods import marker_scores
 
@@ -185,16 +185,53 @@ def test_forest_with_reference_celltypes(adata_pbmc3k, use_original_code, n_jobs
     assert_identical(*run_both(use_original_code, forest))
 
 
-def test_uniform_samples(adata_pbmc3k):
+@pytest.mark.parametrize("obs_dtype", ["category", "object"])
+def test_uniform_samples(adata_pbmc3k, obs_dtype):
     adata = adata_pbmc3k.copy()
+    adata.obs["celltype"] = adata.obs["celltype"].astype(str).astype(obs_dtype)
     adata.obs["train_set"] = np.arange(adata.n_obs) % 3 != 0
-    cts = ["B cells", "Megakaryocytes", "CD4 T cells"]
-    for subsample in [10, 400]:  # without and with oversampling of small cell types
-        original = orig.uniform_samples(adata, "celltype", "train_set", subsample, seed=3, celltypes=cts)
-        current = _forest.uniform_samples(adata, "celltype", "train_set", subsample, seed=3, celltypes=cts)
-        assert (original[0] != current[0]).nnz == 0 and original[0].dtype == current[0].dtype
-        assert_identical(original[1], current[1])
-        assert_identical(np.asarray(original[2]), np.asarray(current[2]))
+    for cts in [["B cells", "Megakaryocytes", "CD4 T cells"], "all"]:
+        for subsample in [10, 400]:  # without and with oversampling of small cell types
+            original = orig.uniform_samples(adata, "celltype", "train_set", subsample, seed=3, celltypes=cts)
+            current = _forest.uniform_samples(adata, "celltype", "train_set", subsample, seed=3, celltypes=cts)
+            assert (original[0] != current[0]).nnz == 0 and original[0].dtype == current[0].dtype
+            assert_identical(original[1], current[1])
+            assert_identical(np.asarray(original[2]), np.asarray(current[2]))
+
+
+@pytest.mark.parametrize("kind", ["categorical", "series", "object_array", "list", "int_categorical"])
+def test_reference_masks_match_isin(kind):
+    """get_reference_masks gives {ct: np.isin(cts, ref)} (the original implementation), also with missing values,
+    unused categories, references that do not occur and empty references."""
+    rng = np.random.default_rng(0)
+    names = [f"c{i}" for i in range(12)]
+    vals = np.array(names, dtype=object)[rng.integers(0, 10, 5000)]  # c10, c11 never occur
+    if kind == "int_categorical":
+        names = list(range(12))
+        vals = rng.integers(0, 10, 5000)
+    cat = pd.Categorical(vals, categories=names)
+    if kind != "int_categorical":
+        cat[::97] = np.nan  # missing values
+    cts = {
+        "categorical": cat,
+        "int_categorical": cat,
+        "series": pd.Series(cat),
+        "object_array": np.asarray(cat, dtype=object),
+        "list": list(np.asarray(cat, dtype=object)),
+    }[kind]
+    ct_to_ref = {
+        names[0]: [names[0], names[1], names[2]],
+        names[3]: [names[3]],
+        names[4]: [names[4], names[11], "not a cell type"],
+        names[5]: [],
+        names[10]: [names[10], names[6]],
+    }
+    current = get_reference_masks(cts, ct_to_ref)
+    assert list(current) == list(ct_to_ref)
+    for ct, ref in ct_to_ref.items():
+        expected = np.isin(cts, ref)
+        assert current[ct].dtype == expected.dtype and current[ct].shape == expected.shape
+        assert (current[ct] == expected).all(), ct
 
 
 def test_celltype_other_is_rejected(adata_pbmc3k):

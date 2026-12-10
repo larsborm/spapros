@@ -1549,10 +1549,8 @@ def get_reference_masks(cts: list, ct_to_ref: Dict[str, list]) -> Dict[str, np.n
                 {'AT1':['AT1','AT2','Club'],'Pericytes':['Pericytes','Smooth muscle']}
 
     """
-    masks = {}
-    for ct, ref in ct_to_ref.items():
-        masks[ct] = np.isin(cts, ref)
-    return masks
+    # Same masks as {ct: np.isin(cts, ref)}, from integer codes (np.isin converted and sorted the labels per cell type)
+    return _forest.reference_masks(cts, ct_to_ref)
 
 
 def single_forest_classifications(
